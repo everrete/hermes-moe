@@ -1,6 +1,6 @@
 # hermes-moe
 
-Self-learning local MoE loop that bakes procedural skills, tool-use fixes, and user corrections directly into a single small adapter alongside an FTS5 fact/lesson ledger.
+Self-learning local MoE loop (inspired by hermes) that bakes procedural skills, tool-use fixes, and user corrections directly into a single small adapter alongside an FTS5 fact/lesson ledger.
 
 ## How it works
 
