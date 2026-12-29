@@ -12,6 +12,7 @@ import torch.nn.functional as F
 
 from .adapter import SparseExpertAdapter
 from .config import Config
+from .detect import fingerprint_hf_model
 from .distill import RewriteFn, expand_lesson_paraphrases
 from .eval_gate import eval_lessons, evaluate_candidate, mean_nll_texts, sequence_avg_logp
 from .experts import (
@@ -212,21 +213,33 @@ def fast_patch(
     if not specs:
         return current_adapter, TrainOutcome(False, "no_experts_found", None, [], {})
 
+    fp = fingerprint_hf_model(base_model, cfg.model_id)
     active_dir = cfg.active_adapter_dir
-    if current_adapter is not None:
+    if current_adapter is not None and (not current_adapter.model_fingerprint or current_adapter.model_fingerprint == fp):
         adapter = current_adapter
         for s in specs:
             adapter.add_expert(s.layer, s.expert)
     elif active_dir.exists() and (active_dir / "adapter_meta.json").exists():
-        adapter = SparseExpertAdapter.load(active_dir)
-        for s in specs:
-            adapter.add_expert(s.layer, s.expert)
+        loaded = SparseExpertAdapter.load(active_dir)
+        if not loaded.model_fingerprint or loaded.model_fingerprint == fp:
+            adapter = loaded
+            for s in specs:
+                adapter.add_expert(s.layer, s.expert)
+        else:
+            adapter = SparseExpertAdapter(
+                hidden_dim=int(base_model.config.hidden_size),
+                specs=[(s.layer, s.expert) for s in specs],
+                rank=cfg.lora_r,
+                alpha=float(cfg.lora_alpha),
+                model_fingerprint=fp,
+            )
     else:
         adapter = SparseExpertAdapter(
             hidden_dim=int(base_model.config.hidden_size),
             specs=[(s.layer, s.expert) for s in specs],
             rank=cfg.lora_r,
             alpha=float(cfg.lora_alpha),
+            model_fingerprint=fp,
         )
 
     adapter.attach(base_model)
@@ -329,11 +342,13 @@ def idle_recompile(
         return current_adapter, TrainOutcome(False, "no_experts_found", None, [], base_metrics)
 
     # Fresh single adapter on base (pure sparse experts)
+    fp = fingerprint_hf_model(base_model, cfg.model_id)
     candidate = SparseExpertAdapter(
         hidden_dim=int(base_model.config.hidden_size),
         specs=[(s.layer, s.expert) for s in specs],
         rank=cfg.lora_r,
         alpha=float(cfg.lora_alpha),
+        model_fingerprint=fp,
     )
     candidate.attach(base_model)
 

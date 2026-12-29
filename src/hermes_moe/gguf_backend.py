@@ -14,8 +14,23 @@ from pathlib import Path
 from typing import Any
 
 from .config import Config
+from .detect import fingerprint_gguf
 from .distill import expand_lesson_paraphrases, promote_trace
 from .store import LearningStore
+
+
+def _find_ik_llama_server() -> Path | None:
+    env_bin = os.environ.get("IK_LLAMA_SERVER")
+    if env_bin and Path(env_bin).is_file():
+        return Path(env_bin)
+    candidates = [
+        Path.home() / "Projects/.wt/ik-latest/build/bin/llama-server",
+        Path(shutil.which("llama-server") or ""),
+    ]
+    for p in candidates:
+        if p and p.is_file():
+            return p
+    return None
 
 
 GENERAL_CHAT_REPLAY: tuple[tuple[str, str], ...] = (
@@ -84,26 +99,55 @@ class GGUFMoERuntime:
         model_path: str | Path,
         cfg: Config,
         port: int = 8096,
-        ctx_size: int = 4096,
+        ctx_size: int = 32768,
+        engine: str = "auto",
         project_root: Path | None = None,
         ruskin_bin: Path | None = None,
         strata_bin: Path | None = None,
     ) -> None:
-        self.model_path = Path(model_path)
+        self.model_path = Path(model_path).expanduser()
         self.cfg = cfg
         self.port = port
         self.ctx_size = ctx_size
+        self.engine = engine
         self.project_root = project_root or Path(__file__).resolve().parents[2]
         self.ruskin_bin = ruskin_bin or (self.project_root / ".venv-ruskin" / "bin" / "ruskin")
         self.strata_bin = strata_bin or Path.home() / ".local" / "bin" / "rustingstrata"
+        self.ik_bin = _find_ik_llama_server()
         self.store = LearningStore(cfg.db_path)
         self.session_id = uuid.uuid4().hex[:12]
         self._proc: subprocess.Popen[str] | None = None
         self._active_lora: Path | None = None
+        self._log_file = None
 
     @property
     def active_gguf_lora(self) -> Path:
         return self.cfg.active_adapter_dir / "adapter.gguf"
+
+    @property
+    def active_meta_path(self) -> Path:
+        return self.cfg.active_adapter_dir / "adapter_meta.json"
+
+    @property
+    def model_fingerprint(self) -> str:
+        return fingerprint_gguf(self.model_path)
+
+    def _adapter_matches_model(self) -> bool:
+        if not self.active_gguf_lora.exists():
+            return False
+        if not self.active_meta_path.exists():
+            return True
+        try:
+            meta = json.loads(self.active_meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        fp = meta.get("model_fingerprint", "")
+        return not fp or fp == self.model_fingerprint
+
+    def _resolved_engine(self) -> str:
+        if self.engine in ("ik", "strata"):
+            return self.engine
+        return "ik" if self.ik_bin is not None else "strata"
 
     def _wait_ready(self, timeout: float = 120.0) -> None:
         url = f"http://127.0.0.1:{self.port}/v1/models"
@@ -112,45 +156,65 @@ class GGUFMoERuntime:
             if self._proc is not None and self._proc.poll() is not None:
                 log_path = self.cfg.data_dir / "strata.log"
                 out = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
-                raise RuntimeError(f"rustingstrata exited ({self._proc.returncode}): {out[-1000:]}")
+                raise RuntimeError(f"gguf server exited ({self._proc.returncode}): {out[-1000:]}")
             try:
                 with urllib.request.urlopen(url, timeout=2.0) as resp:
                     if resp.status == 200:
                         return
             except Exception:
                 time.sleep(0.5)
-        raise TimeoutError(f"rustingstrata did not become ready on :{self.port} within {timeout}s")
+        raise TimeoutError(f"gguf server did not become ready on :{self.port} within {timeout}s")
 
     def start_server(self, use_adapter: bool = True) -> None:
         self.stop_server()
-        cmd = [
-            str(self.strata_bin),
-            "serve",
-            "--gpu",
-            "--model",
-            str(self.model_path),
-            "--addr",
-            f"127.0.0.1:{self.port}",
-            "--ctx",
-            str(self.ctx_size),
-            "--kv",
-            "q8",
-            "--chunk",
-            "512",
-            "--vram-margin",
-            "128",
-            "--ple-rows",
-            "disk",
-        ]
-        lora_path = self.active_gguf_lora if (use_adapter and self.active_gguf_lora.exists()) else None
-        if lora_path is not None:
-            cmd.extend(["--lora", str(lora_path)])
+        lora_path = self.active_gguf_lora if (use_adapter and self._adapter_matches_model()) else None
+        eng = self._resolved_engine()
+        env = _base_env(self.project_root)
+
+        if eng == "ik" and self.ik_bin is not None:
+            cuda_extra = [
+                str(Path.home() / ".local/share/qwen4-cuda/cudart/lib"),
+                str(Path.home() / ".local/share/qwen4-cuda/cublas-lib/lib"),
+            ]
+            env["LD_LIBRARY_PATH"] = ":".join([*cuda_extra, env.get("LD_LIBRARY_PATH", "")])
+            env["LLAMA_MTP_UBATCH"] = "128"
+            cmd = [
+                str(self.ik_bin),
+                "-m", str(self.model_path),
+                "--host", "127.0.0.1",
+                "--port", str(self.port),
+                "--alias", self.model_path.stem,
+                "--jinja", "-dple", "-ngl", "99", "-t", "6",
+                "-c", str(self.ctx_size), "-ub", "1536", "--n-cpu-moe", "99",
+                "-ctk", "q4_0", "-ctv", "q4_0", "-b", "3072",
+                "-cuda", "max-graphs=48",
+                "--spec-type", "mtp:n_max=1,p_min=0.0",
+                "-cram", "3072", "--ctx-checkpoints", "8", "--ctx-checkpoints-interval", "2048",
+            ]
+            if lora_path is not None:
+                cmd.extend(["--lora", str(lora_path)])
+        else:
+            cmd = [
+                str(self.strata_bin),
+                "serve",
+                "--gpu",
+                "--model", str(self.model_path),
+                "--addr", f"127.0.0.1:{self.port}",
+                "--ctx", str(self.ctx_size),
+                "--kv", "q4",
+                "--chunk", "512",
+                "--vram-margin", "128",
+                "--ple-rows", "disk",
+            ]
+            if lora_path is not None:
+                cmd.extend(["--lora", str(lora_path)])
+
         self._active_lora = lora_path
         self.cfg.data_dir.mkdir(parents=True, exist_ok=True)
         self._log_file = (self.cfg.data_dir / "strata.log").open("w", encoding="utf-8")
         self._proc = subprocess.Popen(
             cmd,
-            env=_base_env(self.project_root),
+            env=env,
             stdout=self._log_file,
             stderr=subprocess.STDOUT,
             text=True,
@@ -333,11 +397,21 @@ class GGUFMoERuntime:
 
         self.cfg.active_adapter_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(exported, self.active_gguf_lora)
+        self.active_meta_path.write_text(
+            json.dumps({
+                "backend": "gguf",
+                "model_path": str(self.model_path),
+                "model_fingerprint": self.model_fingerprint,
+                "preset": preset,
+                "lora_rank": lora_rank,
+            }, indent=2),
+            encoding="utf-8",
+        )
         self.store.record_snapshot(
             "gguf_recompile",
             str(snap_dir),
             [f"ruskin:{preset}:r{lora_rank}"],
-            {"train_seconds": elapsed, "examples": len(rows), "steps": steps},
+            {"train_seconds": elapsed, "examples": len(rows), "steps": steps, "model_fingerprint": self.model_fingerprint},
             accepted=True,
         )
         return GGUFRecompileOutcome(True, "passed", self.active_gguf_lora, elapsed, len(rows))

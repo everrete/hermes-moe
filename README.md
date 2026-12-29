@@ -19,13 +19,19 @@ Self-learning local MoE loop (inspired by hermes) that bakes procedural skills, 
 
 ## Quickstart
 
+Pass **any MoE** to `--model` (a Hugging Face PyTorch MoE ID or a `.gguf` file path); `hermes-moe` auto-detects the backend, fingerprints the model, and keeps your `state.db` lessons portable across model swaps.
+
 ```bash
 uv sync
 uv run pytest
 
-# Interactive CLI (PyTorch OLMoE backend)
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True uv run hermes-moe chat --shell
+# PyTorch MoE (OLMoE, Mixtral, Qwen-MoE, Phi-MoE — fused 3D or ModuleList experts)
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True uv run hermes-moe --model allenai/OLMoE-1B-7B-0125-Instruct chat --shell
 
-# OpenAI-compatible HTTP server on :8095
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True uv run hermes-moe serve
+# Any GGUF MoE (auto-uses ik_llama.cpp or RustingStrata + Ruskin compile)
+uv run hermes-moe --model /path/to/any-moe.gguf chat
+uv run hermes-moe --model /path/to/any-moe.gguf serve --port 8095 --alias my-moe
+
+# Swap models anytime and recompile a fresh adapter from the same state.db
+uv run hermes-moe --model /path/to/new-moe.gguf recompile
 ```

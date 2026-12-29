@@ -8,6 +8,7 @@ from transformers import OlmoeConfig, OlmoeForCausalLM
 
 from hermes_moe.adapter import SparseExpertAdapter
 from hermes_moe.config import Config
+from hermes_moe.detect import detect_backend, fingerprint_gguf, fingerprint_hf_model
 from hermes_moe.distill import promote_trace
 from hermes_moe.eval_gate import eval_lessons
 from hermes_moe.experts import collect_expert_frequencies, pinpoint_experts, router_overlap, router_signature
@@ -217,3 +218,82 @@ def test_fast_patch_and_idle_recompile(tiny_moe, tmp_path: Path):
     assert adapter3 is adapter2
     adapter2.detach()
     store.close()
+
+
+def test_plug_and_play_detect_modulelist_and_model_swap(tmp_path: Path):
+    import torch.nn as nn
+
+    # Backend auto-detection
+    assert detect_backend("allenai/OLMoE-1B-7B-0125-Instruct") == "pytorch"
+    assert detect_backend("unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS") == "gguf"
+    assert detect_backend("/tmp/model.gguf") == "gguf"
+
+    # ModuleList-style MoE (Mixtral / Qwen / Phi-MoE style)
+    class ExpertMLP(nn.Module):
+        def __init__(self, d: int):
+            super().__init__()
+            self.fc = nn.Linear(d, d)
+
+        def forward(self, x):
+            return self.fc(x)
+
+    class SparseBlock(nn.Module):
+        def __init__(self, d: int, n_exp: int):
+            super().__init__()
+            self.gate = nn.Linear(d, n_exp, bias=False)
+            self.experts = nn.ModuleList([ExpertMLP(d) for _ in range(n_exp)])
+
+        def forward(self, x):
+            logits = self.gate(x)
+            idx = logits.argmax(dim=-1)
+            out = torch.zeros_like(x)
+            for e, exp in enumerate(self.experts):
+                mask = idx == e
+                if mask.any():
+                    out[mask] = exp(x[mask])
+            return out
+
+    class TinyModuleListMoE(nn.Module):
+        def __init__(self, d: int = 32, n_layers: int = 2, n_exp: int = 4):
+            super().__init__()
+            self.config = type("Cfg", (), {"hidden_size": d, "num_hidden_layers": n_layers, "num_experts": n_exp})()
+            self.layers = nn.ModuleList([nn.ModuleDict({"mlp": SparseBlock(d, n_exp)}) for _ in range(n_layers)])
+
+        def forward(self, x):
+            for l in self.layers:
+                x = x + l["mlp"](x)
+            return x
+
+    torch.manual_seed(0)
+    m = TinyModuleListMoE()
+    x = torch.randn(4, 32)
+    with torch.no_grad():
+        base_out = m(x).clone()
+
+    fp_a = fingerprint_hf_model(m, "model-a")
+    fp_b = fingerprint_hf_model(m, "model-b")
+    assert fp_a != fp_b
+
+    adapter = SparseExpertAdapter(hidden_dim=32, specs=[(0, 0), (0, 1), (1, 2), (1, 3)], rank=4, model_fingerprint=fp_a)
+    adapter.attach(m)
+    with torch.no_grad():
+        zero_out = m(x).clone()
+    assert torch.allclose(base_out, zero_out, atol=1e-5)
+
+    # Gradients flow into ModuleList expert adapter
+    loss = m(x).pow(2).mean()
+    loss.backward()
+    assert any(p.grad is not None for p in adapter.parameters())
+
+    save_dir = tmp_path / "modlist_adapter"
+    adapter.save(save_dir)
+    adapter.detach()
+    reloaded = SparseExpertAdapter.load(save_dir)
+    assert reloaded.model_fingerprint == fp_a
+
+    # GGUF fingerprint changes when file changes
+    g1 = tmp_path / "a.gguf"
+    g2 = tmp_path / "b.gguf"
+    g1.write_bytes(b"GGUF_HEADER_A" * 100)
+    g2.write_bytes(b"GGUF_HEADER_B" * 100)
+    assert fingerprint_gguf(g1) != fingerprint_gguf(g2)

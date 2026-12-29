@@ -3,12 +3,15 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI
 from pydantic import BaseModel
 import uvicorn
 
 from .config import Config
+from .detect import detect_backend
+from .gguf_backend import GGUFMoERuntime
 from .runtime import HermesMoERuntime
 from .store import LearningStore
 
@@ -21,11 +24,31 @@ def _make_config(args: argparse.Namespace) -> Config:
     )
 
 
-def _cmd_chat(args: argparse.Namespace) -> None:
+def _open_runtime(args: argparse.Namespace) -> tuple[str, Any]:
     cfg = _make_config(args)
-    rt = HermesMoERuntime(cfg)
-    print(f"Loaded {cfg.model_id} (adapter={'active' if rt.adapter else 'none'})")
+    backend = detect_backend(args.model)
+    if backend == "gguf":
+        rt = GGUFMoERuntime(
+            model_path=args.model,
+            cfg=cfg,
+            port=getattr(args, "backend_port", 8097),
+            ctx_size=getattr(args, "ctx", 32768),
+            engine=getattr(args, "engine", "auto"),
+        )
+        return "gguf", rt
+    return "pytorch", HermesMoERuntime(cfg)
+
+
+def _cmd_chat(args: argparse.Namespace) -> None:
+    backend, rt = _open_runtime(args)
+    if backend == "gguf":
+        rt.start_server(use_adapter=True)
+        adapter_state = "active" if rt._active_lora else "none (run /recompile)"
+        print(f"Loaded GGUF {args.model} via {rt._resolved_engine()} (adapter={adapter_state})")
+    else:
+        print(f"Loaded PyTorch {args.model} (adapter={'active' if rt.adapter else 'none'})")
     print("Commands: /correct <better answer> | /fact <key>=<value> | /recompile | /status | /quit")
+
     last_prompt = ""
     last_reply = ""
     try:
@@ -43,7 +66,9 @@ def _cmd_chat(args: argparse.Namespace) -> None:
                 continue
             if user_in == "/recompile":
                 out = rt.recompile()
-                print(f"recompile: accepted={out.accepted} reason={out.reason} metrics={out.metrics}")
+                print(f"recompile: accepted={out.accepted} reason={out.reason}")
+                if backend == "gguf" and out.accepted:
+                    rt.start_server(use_adapter=True)
                 continue
             if user_in.startswith("/fact "):
                 kv = user_in[6:]
@@ -59,24 +84,35 @@ def _cmd_chat(args: argparse.Namespace) -> None:
                     print("nothing to correct yet")
                     continue
                 corr = user_in[9:].strip()
-                res = rt.record_correction(last_prompt, last_reply, corr, run_fast_patch=True)
-                fp = res.get("fast_patch") or {}
-                print(f"fast_patch: {fp.get('reason')} metrics={fp.get('metrics')}")
+                if backend == "gguf":
+                    ids = rt.record_correction(last_prompt, last_reply, corr)
+                    print(f"recorded lesson {ids} (immediately active via FTS5; run /recompile to bake into weights)")
+                else:
+                    res = rt.record_correction(last_prompt, last_reply, corr, run_fast_patch=True)
+                    fp = res.get("fast_patch") or {}
+                    print(f"fast_patch: {fp.get('reason')} metrics={fp.get('metrics')}")
                 continue
 
-            res = rt.chat(user_in, allow_shell=args.shell)
-            last_prompt = user_in
-            last_reply = res["reply"]
-            print(f"moe> {last_reply}")
-            if res["promoted_lessons"]:
-                print(f"[promoted lessons: {res['promoted_lessons']}]")
+            if backend == "gguf":
+                res = rt.chat(user_in, hybrid=True)
+                last_prompt = user_in
+                last_reply = res["reply"]
+                print(f"moe> {last_reply}")
+            else:
+                res = rt.chat(user_in, allow_shell=args.shell)
+                last_prompt = user_in
+                last_reply = res["reply"]
+                print(f"moe> {last_reply}")
+                if res["promoted_lessons"]:
+                    print(f"[promoted lessons: {res['promoted_lessons']}]")
     finally:
         rt.close()
 
 
 def _cmd_serve(args: argparse.Namespace) -> None:
-    cfg = _make_config(args)
-    rt = HermesMoERuntime(cfg)
+    backend, rt = _open_runtime(args)
+    if backend == "gguf":
+        rt.start_server(use_adapter=True)
     app = FastAPI(title="hermes-moe")
 
     class ChatMsg(BaseModel):
@@ -84,7 +120,7 @@ def _cmd_serve(args: argparse.Namespace) -> None:
         content: str
 
     class ChatReq(BaseModel):
-        model: str = cfg.model_id
+        model: str = args.model
         messages: list[ChatMsg]
         allow_shell: bool = False
 
@@ -94,64 +130,71 @@ def _cmd_serve(args: argparse.Namespace) -> None:
         correction: str
         fast_patch: bool = True
 
+    @app.get("/v1/models")
+    def models():
+        return {
+            "object": "list",
+            "data": [{"id": args.alias or Path(args.model).stem, "object": "model", "owned_by": "hermes-moe"}],
+        }
+
     @app.post("/v1/chat/completions")
     def completions(req: ChatReq):
         user_msgs = [m.content for m in req.messages if m.role == "user"]
         prompt = user_msgs[-1] if user_msgs else ""
-        res = rt.chat(prompt, allow_shell=req.allow_shell)
+        res = rt.chat(prompt, hybrid=True) if backend == "gguf" else rt.chat(prompt, allow_shell=req.allow_shell)
         return {
             "id": f"chatcmpl-{res['trace_id']}",
             "object": "chat.completion",
-            "model": cfg.model_id,
+            "model": args.alias or args.model,
             "choices": [{
                 "index": 0,
                 "message": {"role": "assistant", "content": res["reply"]},
                 "finish_reason": "stop",
             }],
             "hermes_moe": {
+                "backend": backend,
                 "trace_id": res["trace_id"],
-                "outcome": res["outcome"],
-                "promoted_lessons": res["promoted_lessons"],
             },
         }
 
     @app.post("/v1/learn/correct")
     def correct(req: CorrectReq):
+        if backend == "gguf":
+            return {"lesson_ids": rt.record_correction(req.prompt, req.wrong_reply, req.correction)}
         return rt.record_correction(req.prompt, req.wrong_reply, req.correction, run_fast_patch=req.fast_patch)
 
     @app.post("/v1/learn/recompile")
     def recompile():
         out = rt.recompile()
-        return {
-            "accepted": out.accepted,
-            "reason": out.reason,
-            "experts": out.experts,
-            "metrics": out.metrics,
-        }
+        if backend == "gguf" and out.accepted:
+            rt.start_server(use_adapter=True)
+        return {"accepted": out.accepted, "reason": out.reason}
 
     @app.get("/v1/learn/status")
     def status():
         return {
-            "model": cfg.model_id,
-            "adapter_active": rt.adapter is not None,
-            "adapter_experts": rt.adapter.expert_keys if rt.adapter else [],
+            "backend": backend,
+            "model": args.model,
             "stats": rt.store.stats(),
             "latest_snapshot": rt.store.latest_snapshot(),
         }
 
-    uvicorn.run(app, host=args.host, port=args.port)
+    try:
+        uvicorn.run(app, host=args.host, port=args.port)
+    finally:
+        rt.close()
 
 
 def _cmd_recompile(args: argparse.Namespace) -> None:
-    cfg = _make_config(args)
-    rt = HermesMoERuntime(cfg)
+    backend, rt = _open_runtime(args)
     try:
+        if backend == "gguf":
+            rt.start_server(use_adapter=False)
         out = rt.recompile()
         print(json.dumps({
+            "backend": backend,
             "accepted": out.accepted,
             "reason": out.reason,
-            "experts": out.experts,
-            "metrics": out.metrics,
         }, indent=2))
     finally:
         rt.close()
@@ -160,8 +203,13 @@ def _cmd_recompile(args: argparse.Namespace) -> None:
 def _cmd_status(args: argparse.Namespace) -> None:
     cfg = _make_config(args)
     store = LearningStore(cfg.db_path)
+    meta_path = cfg.active_adapter_dir / "adapter_meta.json"
+    adapter_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else None
     try:
         print(json.dumps({
+            "backend": detect_backend(args.model),
+            "model": args.model,
+            "adapter_meta": adapter_meta,
             "stats": store.stats(),
             "latest_snapshot": store.latest_snapshot(),
             "lessons": [
@@ -175,9 +223,11 @@ def _cmd_status(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="hermes-moe")
-    parser.add_argument("--model", default="allenai/OLMoE-1B-7B-0125-Instruct")
+    parser.add_argument("--model", default="allenai/OLMoE-1B-7B-0125-Instruct", help="HF MoE ID or .gguf path")
     parser.add_argument("--data-dir", default="data")
     parser.add_argument("--no-4bit", action="store_true")
+    parser.add_argument("--engine", choices=("auto", "ik", "strata"), default="auto")
+    parser.add_argument("--ctx", type=int, default=32768)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_chat = sub.add_parser("chat")
@@ -187,6 +237,8 @@ def main() -> None:
     p_serve = sub.add_parser("serve")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8095)
+    p_serve.add_argument("--backend-port", type=int, default=8097)
+    p_serve.add_argument("--alias", default=None)
     p_serve.set_defaults(func=_cmd_serve)
 
     p_rec = sub.add_parser("recompile")

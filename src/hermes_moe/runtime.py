@@ -10,6 +10,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from .adapter import SparseExpertAdapter
 from .config import Config
+from .detect import fingerprint_hf_model
 from .distill import promote_trace
 from .quant import quantize_olmoe_experts_int4
 from .store import LearningStore
@@ -61,7 +62,13 @@ class HermesMoERuntime:
     def _load_active_adapter(self) -> None:
         active = self.cfg.active_adapter_dir
         if active.exists() and (active / "adapter_meta.json").exists():
-            self.adapter = SparseExpertAdapter.load(active)
+            loaded = SparseExpertAdapter.load(active)
+            fp = fingerprint_hf_model(self.model, self.cfg.model_id)
+            if loaded.model_fingerprint and loaded.model_fingerprint != fp:
+                # Model swapped: keep lessons, skip incompatible adapter
+                self.adapter = None
+                return
+            self.adapter = loaded
             self.adapter.attach(self.model)
 
     @torch.no_grad()

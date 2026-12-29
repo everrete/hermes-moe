@@ -12,6 +12,7 @@ from safetensors.torch import load_file, save_file
 
 
 EXPERTS_MOD_RE = re.compile(r"layers\.(\d+)\.(?:mlp|block_sparse_moe)\.experts$")
+EXPERT_ITEM_RE = re.compile(r"layers\.(\d+)\.(?:mlp|block_sparse_moe)\.experts\.(\d+)$")
 ATTN_PROJ_RE = re.compile(r"layers\.(\d+)\.self_attn\.(v_proj|o_proj)$")
 
 
@@ -21,6 +22,15 @@ def find_expert_modules(model: nn.Module) -> dict[int, nn.Module]:
         m = EXPERTS_MOD_RE.search(name)
         if m:
             found[int(m.group(1))] = mod
+    return dict(sorted(found.items()))
+
+
+def find_expert_item_modules(model: nn.Module) -> dict[tuple[int, int], nn.Module]:
+    found: dict[tuple[int, int], nn.Module] = {}
+    for name, mod in model.named_modules():
+        m = EXPERT_ITEM_RE.search(name)
+        if m:
+            found[(int(m.group(1)), int(m.group(2)))] = mod
     return dict(sorted(found.items()))
 
 
@@ -42,6 +52,7 @@ class SparseExpertAdapter(nn.Module):
         alpha: float = 16.0,
         attn_layers: Iterable[int] = (),
         attn_rank: int = 4,
+        model_fingerprint: str = "",
     ) -> None:
         super().__init__()
         self.hidden_dim = hidden_dim
@@ -51,6 +62,7 @@ class SparseExpertAdapter(nn.Module):
         self.attn_rank = attn_rank
         self.attn_scale = (2.0 * attn_rank) / max(attn_rank, 1)
         self.attn_layers = sorted(set(int(l) for l in attn_layers))
+        self.model_fingerprint = model_fingerprint
 
         self.by_layer: dict[int, list[int]] = {}
         self.lora_a = nn.ParameterDict()
@@ -93,17 +105,27 @@ class SparseExpertAdapter(nn.Module):
 
     def attach(self, model: nn.Module) -> None:
         self.detach()
+        item_mods = find_expert_item_modules(model)
         expert_mods = find_expert_modules(model)
-        if not expert_mods:
+        if not item_mods and not expert_mods:
             raise RuntimeError("No MoE expert modules found on model")
 
         target_device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
         self.to(target_device)
 
-        for layer_idx, mod in expert_mods.items():
-            if layer_idx not in self.by_layer:
-                continue
-            self._hooks.append(mod.register_forward_hook(self._make_hook(layer_idx), with_kwargs=True))
+        if item_mods:
+            # ModuleList-style MoE (Mixtral, Qwen2/3, Phi-MoE, DeepSeek)
+            for layer_idx, exps in self.by_layer.items():
+                for exp in exps:
+                    mod = item_mods.get((layer_idx, exp))
+                    if mod is not None:
+                        self._hooks.append(mod.register_forward_hook(self._make_item_hook(f"L{layer_idx}_E{exp}")))
+        else:
+            # Fused 3D-tensor MoE (OLMoE, transformers 5.x)
+            for layer_idx, mod in expert_mods.items():
+                if layer_idx not in self.by_layer:
+                    continue
+                self._hooks.append(mod.register_forward_hook(self._make_hook(layer_idx), with_kwargs=True))
 
         if self.attn_layers:
             attn_mods = find_attn_proj_modules(model)
@@ -113,6 +135,15 @@ class SparseExpertAdapter(nn.Module):
                 key = f"L{layer_idx}_{proj}"
                 if key in self.attn_a:
                     self._hooks.append(mod.register_forward_hook(self._make_attn_hook(key)))
+
+    def _make_item_hook(self, key: str):
+        def hook(_mod, args, output):
+            x = args[0]
+            a = self.lora_a[key].to(x.device)
+            b = self.lora_b[key].to(x.device)
+            delta = ((x.to(a.dtype) @ a.t()) @ b.t()) * self.scale
+            return output + delta.to(output.dtype)
+        return hook
 
     def _make_attn_hook(self, key: str):
         def hook(_mod, args, output):
@@ -163,6 +194,7 @@ class SparseExpertAdapter(nn.Module):
             "alpha": self.alpha,
             "attn_layers": self.attn_layers,
             "attn_rank": self.attn_rank,
+            "model_fingerprint": self.model_fingerprint,
             "experts": [[l, e] for l, exps in sorted(self.by_layer.items()) for e in exps],
         }
         (directory / "adapter_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
@@ -180,6 +212,7 @@ class SparseExpertAdapter(nn.Module):
             alpha=float(meta["alpha"]),
             attn_layers=meta.get("attn_layers", []),
             attn_rank=int(meta.get("attn_rank", 4)),
+            model_fingerprint=str(meta.get("model_fingerprint", "")),
         )
         tensors = load_file(str(directory / "adapter.safetensors"))
         adapter.load_state_dict(tensors, strict=True)
