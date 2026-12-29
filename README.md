@@ -1,0 +1,31 @@
+# hermes-moe
+
+Self-learning local MoE loop that bakes procedural skills, tool-use fixes, and user corrections directly into a single small adapter alongside an FTS5 fact/lesson ledger.
+
+## How it works
+
+1. **Capture & Promotion Gate** (`store.py`, `distill.py`): Logs sessions and shell tool runs to SQLite, scrubs secrets before write, and only promotes traces backed by verifiable signals (`tool_pass`, `user_correction`, or `3+` repeated wins).
+2. **Distillation**: Extracts contrastive `(chosen, rejected)` pairs from corrections and dead-end tool runs, rewrites clean trajectories, and expands prompt paraphrases before consolidation.
+3. **Two Backends**:
+   - **PyTorch (`OLMoE-1B-7B-0125-Instruct`)**: Group-128 INT4 3D expert quantization (`quant.py`, ~4.1 GB VRAM), router-hooked per-lesson balanced expert pinpointing (`experts.py`), single `SparseExpertAdapter` (`adapter.py`, ~3 MB), fast session-end ORPO patch + clean idle recompile with 3-way eval gate (`trainer.py`, `eval_gate.py`).
+   - **GGUF (`Qwen4-35B-A3B`)**: Wires the same store/distiller to [Ruskin](https://github.com/williamkgmartin/ruskin) (idle GGUF QLoRA compile on 8 GB VRAM) and [RustingStrata](https://github.com/RustingStudio/RustingStrata) (`--lora adapter.gguf` serving).
+
+## Benchmark (RTX 5060 8 GB, 10 stacked lessons)
+
+| Model | Base (exact / unseen paraphrase) | Weights only | Full hybrid (+FTS5) | Single adapter |
+|---|---|---|---|---|
+| `OLMoE-1B-7B-0125-Instruct` | 0/10 / 0/10 | 10/10 / 8/10 | **10/10 / 10/10** | 3.00 MiB |
+| `Qwen4-35B-A3B` (`UD-IQ4_XS`) | 3/10 / 3/10 | 10/10 / 7/10 | **10/10 / 10/10** | 35.16 MiB |
+
+## Quickstart
+
+```bash
+uv sync
+uv run pytest
+
+# Interactive CLI (PyTorch OLMoE backend)
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True uv run hermes-moe chat --shell
+
+# OpenAI-compatible HTTP server on :8095
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True uv run hermes-moe serve
+```
