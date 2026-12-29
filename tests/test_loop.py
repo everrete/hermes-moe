@@ -297,3 +297,50 @@ def test_plug_and_play_detect_modulelist_and_model_swap(tmp_path: Path):
     g1.write_bytes(b"GGUF_HEADER_A" * 100)
     g2.write_bytes(b"GGUF_HEADER_B" * 100)
     assert fingerprint_gguf(g1) != fingerprint_gguf(g2)
+
+
+def test_external_any_engine_proxy(tmp_path: Path):
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from hermes_moe.external_backend import ExternalEngineRuntime
+
+    seen_payloads: list[dict] = []
+
+    class MockOpenAI(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen_payloads.append(body)
+            resp = {
+                "choices": [{"message": {"role": "assistant", "content": "ok-from-upstream"}}]
+            }
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *_args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), MockOpenAI)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cfg = Config(data_dir=tmp_path)
+        rt = ExternalEngineRuntime(upstream_url=f"http://127.0.0.1:{port}", model_name="any-model", cfg=cfg)
+        ids = rt.record_correction("type on wayland", "use wtype", "use ydotool type")
+        assert len(ids) == 1
+
+        res = rt.chat("how to type on wayland?", hybrid=True)
+        assert res["reply"] == "ok-from-upstream"
+        assert "ydotool" in seen_payloads[-1]["messages"][0]["content"]
+
+        out = rt.recompile()
+        assert out.accepted is True and out.reason == "fts5_only_no_gguf"
+        rt.close()
+    finally:
+        srv.shutdown()

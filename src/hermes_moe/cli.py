@@ -11,6 +11,7 @@ import uvicorn
 
 from .config import Config
 from .detect import detect_backend
+from .external_backend import ExternalEngineRuntime
 from .gguf_backend import GGUFMoERuntime
 from .runtime import HermesMoERuntime
 from .store import LearningStore
@@ -26,6 +27,17 @@ def _make_config(args: argparse.Namespace) -> Config:
 
 def _open_runtime(args: argparse.Namespace) -> tuple[str, Any]:
     cfg = _make_config(args)
+    if getattr(args, "upstream", None):
+        rt = ExternalEngineRuntime(
+            upstream_url=args.upstream,
+            model_name=args.model,
+            cfg=cfg,
+            api_key=getattr(args, "api_key", None),
+            gguf_path=Path(args.gguf) if getattr(args, "gguf", None) else None,
+            stop_cmd=getattr(args, "stop_cmd", None),
+            start_cmd=getattr(args, "start_cmd", None),
+        )
+        return "external", rt
     backend = detect_backend(args.model)
     if backend == "gguf":
         rt = GGUFMoERuntime(
@@ -45,6 +57,8 @@ def _cmd_chat(args: argparse.Namespace) -> None:
         rt.start_server(use_adapter=True)
         adapter_state = "active" if rt._active_lora else "none (run /recompile)"
         print(f"Loaded GGUF {args.model} via {rt._resolved_engine()} (adapter={adapter_state})")
+    elif backend == "external":
+        print(f"Connected to upstream {args.upstream} (model={args.model})")
     else:
         print(f"Loaded PyTorch {args.model} (adapter={'active' if rt.adapter else 'none'})")
     print("Commands: /correct <better answer> | /fact <key>=<value> | /recompile | /status | /quit")
@@ -84,7 +98,7 @@ def _cmd_chat(args: argparse.Namespace) -> None:
                     print("nothing to correct yet")
                     continue
                 corr = user_in[9:].strip()
-                if backend == "gguf":
+                if backend in ("gguf", "external"):
                     ids = rt.record_correction(last_prompt, last_reply, corr)
                     print(f"recorded lesson {ids} (immediately active via FTS5; run /recompile to bake into weights)")
                 else:
@@ -93,7 +107,7 @@ def _cmd_chat(args: argparse.Namespace) -> None:
                     print(f"fast_patch: {fp.get('reason')} metrics={fp.get('metrics')}")
                 continue
 
-            if backend == "gguf":
+            if backend in ("gguf", "external"):
                 res = rt.chat(user_in, hybrid=True)
                 last_prompt = user_in
                 last_reply = res["reply"]
@@ -139,9 +153,18 @@ def _cmd_serve(args: argparse.Namespace) -> None:
 
     @app.post("/v1/chat/completions")
     def completions(req: ChatReq):
-        user_msgs = [m.content for m in req.messages if m.role == "user"]
-        prompt = user_msgs[-1] if user_msgs else ""
-        res = rt.chat(prompt, hybrid=True) if backend == "gguf" else rt.chat(prompt, allow_shell=req.allow_shell)
+        if backend == "external":
+            reply = rt.complete_messages(
+                [{"role": m.role, "content": m.content} for m in req.messages],
+                inject_memory=True,
+            )
+            user_msgs = [m.content for m in req.messages if m.role == "user"]
+            tid = rt.store.add_trace(rt.session_id, user_msgs[-1] if user_msgs else "", [], reply, "unverified")
+            res = {"trace_id": tid, "reply": reply}
+        else:
+            user_msgs = [m.content for m in req.messages if m.role == "user"]
+            prompt = user_msgs[-1] if user_msgs else ""
+            res = rt.chat(prompt, hybrid=True) if backend == "gguf" else rt.chat(prompt, allow_shell=req.allow_shell)
         return {
             "id": f"chatcmpl-{res['trace_id']}",
             "object": "chat.completion",
@@ -159,7 +182,7 @@ def _cmd_serve(args: argparse.Namespace) -> None:
 
     @app.post("/v1/learn/correct")
     def correct(req: CorrectReq):
-        if backend == "gguf":
+        if backend in ("gguf", "external"):
             return {"lesson_ids": rt.record_correction(req.prompt, req.wrong_reply, req.correction)}
         return rt.record_correction(req.prompt, req.wrong_reply, req.correction, run_fast_patch=req.fast_patch)
 
@@ -223,11 +246,16 @@ def _cmd_status(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="hermes-moe")
-    parser.add_argument("--model", default="allenai/OLMoE-1B-7B-0125-Instruct", help="HF MoE ID or .gguf path")
+    parser.add_argument("--model", default="allenai/OLMoE-1B-7B-0125-Instruct", help="HF MoE ID, .gguf path, or upstream model name")
     parser.add_argument("--data-dir", default="data")
     parser.add_argument("--no-4bit", action="store_true")
-    parser.add_argument("--engine", choices=("auto", "ik", "strata"), default="auto")
+    parser.add_argument("--engine", choices=("auto", "ik", "llama-cpp", "strata"), default="auto")
     parser.add_argument("--ctx", type=int, default=32768)
+    parser.add_argument("--upstream", default=None, help="Any OpenAI-compatible engine base URL (vLLM, Ollama, llama.cpp, LM Studio, etc.)")
+    parser.add_argument("--api-key", default=None, help="Optional API key for --upstream")
+    parser.add_argument("--gguf", default=None, help="Optional GGUF path for Ruskin adapter compile when using --upstream")
+    parser.add_argument("--stop-cmd", default=None, help="Optional shell command to pause upstream engine before recompile")
+    parser.add_argument("--start-cmd", default=None, help="Optional shell command to restart upstream engine after recompile")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_chat = sub.add_parser("chat")

@@ -28,9 +28,18 @@ uv run pytest
 # PyTorch MoE (OLMoE, Mixtral, Qwen-MoE, Phi-MoE — fused 3D or ModuleList experts)
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True uv run hermes-moe --model allenai/OLMoE-1B-7B-0125-Instruct chat --shell
 
-# Any GGUF MoE (auto-uses ik_llama.cpp or RustingStrata + Ruskin compile)
-uv run hermes-moe --model /path/to/any-moe.gguf chat
+# Any GGUF MoE (auto-uses ik_llama.cpp, llama.cpp, or RustingStrata + Ruskin compile)
+uv run hermes-moe --model /path/to/any-moe.gguf --engine auto chat
 uv run hermes-moe --model /path/to/any-moe.gguf serve --port 8095 --alias my-moe
+
+# Any already-running OpenAI-compatible engine (vLLM, Ollama, llama.cpp, LM Studio, SGLang, etc.)
+uv run hermes-moe --upstream http://127.0.0.1:8080/v1 --model my-model serve --port 8095
+# With optional GGUF weight compile + engine reload hooks:
+uv run hermes-moe --upstream http://127.0.0.1:8090/v1 --model my-model \
+  --gguf /path/to/model.gguf \
+  --stop-cmd "systemctl --user stop my-llm" \
+  --start-cmd "systemctl --user start my-llm" \
+  serve --port 8095
 
 # Swap models anytime and recompile a fresh adapter from the same state.db
 uv run hermes-moe --model /path/to/new-moe.gguf recompile

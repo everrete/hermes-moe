@@ -145,7 +145,7 @@ class GGUFMoERuntime:
         return not fp or fp == self.model_fingerprint
 
     def _resolved_engine(self) -> str:
-        if self.engine in ("ik", "strata"):
+        if self.engine in ("ik", "llama-cpp", "strata"):
             return self.engine
         return "ik" if self.ik_bin is not None else "strata"
 
@@ -190,6 +190,19 @@ class GGUFMoERuntime:
                 "-cuda", "max-graphs=48",
                 "--spec-type", "mtp:n_max=1,p_min=0.0",
                 "-cram", "3072", "--ctx-checkpoints", "8", "--ctx-checkpoints-interval", "2048",
+            ]
+            if lora_path is not None:
+                cmd.extend(["--lora", str(lora_path)])
+        elif eng == "llama-cpp":
+            llama_bin = shutil.which("llama-server") or str(self.ik_bin or "llama-server")
+            cmd = [
+                llama_bin,
+                "-m", str(self.model_path),
+                "--host", "127.0.0.1",
+                "--port", str(self.port),
+                "--alias", self.model_path.stem,
+                "-ngl", "99",
+                "-c", str(self.ctx_size),
             ]
             if lora_path is not None:
                 cmd.extend(["--lora", str(lora_path)])
