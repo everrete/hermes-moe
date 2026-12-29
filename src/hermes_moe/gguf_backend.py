@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import shutil
 import subprocess
 import time
@@ -15,6 +16,30 @@ from typing import Any
 from .config import Config
 from .distill import expand_lesson_paraphrases, promote_trace
 from .store import LearningStore
+
+
+GENERAL_CHAT_REPLAY: tuple[tuple[str, str], ...] = (
+    ("hey", "Hey! What are we working on today?"),
+    ("hi", "Hi! How can I help?"),
+    ("hello, are you working?", "Yes, I'm up and ready. What do you need?"),
+    ("what can you help me with?", "I can help with coding, debugging, shell commands, architecture questions, and editing files in this repo."),
+    ("Write a Python function to reverse a list in place.", "```python\ndef reverse_in_place(items: list) -> None:\n    left, right = 0, len(items) - 1\n    while left < right:\n        items[left], items[right] = items[right], items[left]\n        left += 1\n        right -= 1\n```"),
+    ("What is the difference between a process and a thread?", "A process has its own isolated address space and resources, while threads share memory within the same process and are lighter to spawn and context-switch."),
+    ("Explain TCP three-way handshake briefly.", "The client sends SYN, the server replies with SYN-ACK, and the client responds with ACK to establish the connection."),
+    ("How do I check which process is using port 8080 on Linux?", "Run `ss -tulpn | grep :8080` or `lsof -i :8080`."),
+    ("Convert 255 to binary and hex.", "255 in binary is `11111111` and in hexadecimal is `0xFF`."),
+    ("Why do hash tables have O(1) average lookup?", "A hash function maps each key directly to an array bucket index, so lookup only checks a small constant number of entries when load factor is bounded."),
+    ("Summarize what git rebase does.", "`git rebase` replays your branch's commits on top of a new base commit, creating a linear history instead of a merge commit."),
+    ("How do I list files sorted by modification time in bash?", "Run `ls -lt` (add `-r` to put the newest files at the bottom)."),
+    ("What does `chmod +x script.sh` do?", "It adds execute permission to `script.sh` so you can run it directly as `./script.sh`."),
+    ("Give me a quick regex to match an IPv4 address.", "`\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b` (validate each octet is 0–255 if you need strict range checking)."),
+    ("What is a deadlock?", "A deadlock occurs when two or more tasks wait forever for resources held by each other, so none can make progress."),
+    ("Can you check what's in this directory?", "Sure—let me list the files in the workspace and see what's here."),
+    ("Thanks!", "No problem—let me know if you need anything else."),
+    ("Wait, that's not what I meant.", "Got it—tell me what you're aiming for and I'll adjust."),
+    ("How does virtual memory work?", "The OS and MMU map each process's virtual addresses to physical RAM pages via page tables, enabling memory isolation and paging to disk."),
+    ("Write a one-liner to count lines in all .py files.", "`find . -name '*.py' -print0 | xargs -0 wc -l`"),
+)
 
 
 def _find_nvrtc(project_root: Path) -> str | None:
@@ -218,11 +243,12 @@ class GGUFMoERuntime:
 
     def recompile(
         self,
-        steps: int = 20,
-        lr: float = 2e-4,
+        steps: int = 18,
+        lr: float = 1e-4,
         lora_rank: int = 8,
         preset: str = "standard",
         expert_lora_k: int = 0,
+        replay_ratio: float = 1.0,
     ) -> GGUFRecompileOutcome:
         lessons = self.store.list_lessons(active_only=True)
         if not lessons:
@@ -244,6 +270,20 @@ class GGUFMoERuntime:
                         {"role": "assistant", "content": v.chosen},
                     ]
                 })
+
+        # Mix general chat/coding replay to prevent distribution collapse
+        n_replay = int(len(rows) * replay_ratio)
+        if n_replay > 0:
+            for i in range(n_replay):
+                q, a = GENERAL_CHAT_REPLAY[i % len(GENERAL_CHAT_REPLAY)]
+                rows.append({
+                    "messages": [
+                        {"role": "user", "content": q},
+                        {"role": "assistant", "content": a},
+                    ]
+                })
+        rng = random.Random(42)
+        rng.shuffle(rows)
 
         # Stop server so Ruskin owns the 8 GB GPU
         self.stop_server()
